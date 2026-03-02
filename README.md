@@ -1,2 +1,1 @@
-# botllm_adaptor
-botllm_adaptor
+# llm_adaptor

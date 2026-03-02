@@ -1,0 +1,668 @@
+// Copyright © 2016- 2025 Wuhan Sesame Small Customer Service Network Technology Co., Ltd.
+
+package adaptor
+
+import (
+	"encoding/json"
+	"errors"
+	"regexp"
+	"strings"
+
+	"github.com/AsswlIot/botllm_adaptor/api/ali"
+	"github.com/AsswlIot/botllm_adaptor/api/azure"
+	"github.com/AsswlIot/botllm_adaptor/api/baichuan"
+	"github.com/AsswlIot/botllm_adaptor/api/baidu"
+	"github.com/AsswlIot/botllm_adaptor/api/claude"
+	"github.com/AsswlIot/botllm_adaptor/api/cohere"
+	"github.com/AsswlIot/botllm_adaptor/api/deepseek"
+	"github.com/AsswlIot/botllm_adaptor/api/gemini"
+	"github.com/AsswlIot/botllm_adaptor/api/hunyuan"
+	"github.com/AsswlIot/botllm_adaptor/api/lingyiwanwu"
+	"github.com/AsswlIot/botllm_adaptor/api/minimax"
+	"github.com/AsswlIot/botllm_adaptor/api/moonshot"
+	"github.com/AsswlIot/botllm_adaptor/api/ollama"
+	"github.com/AsswlIot/botllm_adaptor/api/openai"
+	openaiagent "github.com/AsswlIot/botllm_adaptor/api/openaiAgent"
+	"github.com/AsswlIot/botllm_adaptor/api/siliconflow"
+	"github.com/AsswlIot/botllm_adaptor/api/spark"
+	"github.com/AsswlIot/botllm_adaptor/api/volcenginev3"
+	"github.com/AsswlIot/botllm_adaptor/api/xinference"
+	"github.com/AsswlIot/botllm_adaptor/api/zhipu"
+	"github.com/AsswlIot/botllm_adaptor/basics"
+	"github.com/AsswlIot/botllm_adaptor/define"
+	"github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common"
+	tencentHunyuan "github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/hunyuan/v20230901"
+	"github.com/zhimaAi/go_tools/logs"
+	"github.com/zhimaAi/go_tools/tool"
+)
+
+type ZhimaChatCompletionMessage struct {
+	Role             string `form:"role" json:"role"`
+	Content          string `form:"content" json:"content"`
+	Function         Function
+	questionMultiple QuestionMultiple
+}
+
+func (m *ZhimaChatCompletionMessage) SetQuestionMultiple(questionMultiple QuestionMultiple) {
+	m.Content = tool.JsonEncodeNoError(questionMultiple)
+	m.questionMultiple = questionMultiple
+}
+
+type zhimaChatCompletionMessageReal struct {
+	Role     string   `form:"role" json:"role"`
+	Content  any      `form:"content" json:"content"`
+	Function Function `json:"function,omitzero"`
+}
+
+func (m *ZhimaChatCompletionMessage) MarshalJSON() ([]byte, error) {
+	message := zhimaChatCompletionMessageReal{
+		Role:     m.Role,
+		Content:  m.Content,
+		Function: m.Function,
+	}
+	if len(m.questionMultiple) > 0 {
+		message.Content = m.questionMultiple
+	}
+	return json.Marshal(message)
+}
+
+func MessagesPopSystemRole(messages []ZhimaChatCompletionMessage) ([]ZhimaChatCompletionMessage, string) {
+	newMsgs, system := make([]ZhimaChatCompletionMessage, 0), ``
+	for i := range messages {
+		if messages[i].Role == `system` {
+			system += messages[i].Content
+		} else {
+			newMsgs = append(newMsgs, messages[i])
+		}
+	}
+	return newMsgs, system
+}
+
+func (m *ZhimaChatCompletionMessage) UnmarshalJSON(data []byte) error {
+	message := zhimaChatCompletionMessageReal{}
+	if err := json.Unmarshal(data, &message); err != nil {
+		return err
+	}
+	m.Role = message.Role
+	if content, ok := message.Content.(string); ok {
+		m.Content = content
+	} else {
+		bs, err := json.Marshal(message.Content)
+		if err != nil {
+			return err
+		}
+		m.Content = string(bs)
+	}
+	m.Function = message.Function
+	return nil
+}
+
+type Function struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+type ZhimaChatCompletionRequest struct {
+	Messages      []ZhimaChatCompletionMessage `json:"messages"`
+	MaxToken      int                          `json:"max_token,omitzero"`
+	Temperature   float64                      `json:"temperature,omitzero"`
+	FunctionTools []FunctionTool               `json:"function_tools,omitzero"`
+	Tools         []FunctionTool               `json:"tools,omitzero"`
+}
+type FunctionTool struct {
+	Name        string     `json:"name"`
+	Description string     `json:"description"`
+	Parameters  Parameters `json:"parameters"`
+}
+type Parameters struct {
+	Type       string      `json:"type"`
+	Properties interface{} `json:"properties"`
+	Required   []string    `json:"required"`
+}
+
+type ZhimaChatCompletionResponse struct {
+	Result              string             `json:"result"`
+	PromptToken         int                `json:"prompt_token"`
+	CompletionToken     int                `json:"completion_token"`
+	FunctionToolCalls   []FunctionToolCall `json:"function_tool_calls"`
+	IsValidFunctionCall bool               `json:"is_valid_function_call"`
+	ReasoningContent    string             `json:"reasoning_content"`
+}
+type FunctionToolCall struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+func (a *Adaptor) CreateChatCompletion(req ZhimaChatCompletionRequest) (ZhimaChatCompletionResponse, error) {
+	if len(req.Messages) == 0 {
+		return ZhimaChatCompletionResponse{}, errors.New("messages is required")
+	}
+
+	jsonStr, _ := tool.JsonEncodeIndent(req.Messages, ``, "\t")
+	logs.Debug(`messages:%s`, jsonStr)
+	jsonStr, _ = tool.JsonEncodeIndent(req.FunctionTools, ``, "\t")
+	logs.Debug(`function_tools:%s`, jsonStr)
+
+	switch a.meta.Corp {
+	case "openai", "302ai":
+		apiUrl := "https://api.openai.com/v1"
+		switch a.meta.Corp {
+		case "302ai":
+			apiUrl = "https://api.302ai.cn/v1"
+		}
+		client := openai.NewClient(apiUrl, a.meta.APIKey, &openai.ErrorResponse{})
+		var tools []interface{}
+		for _, v := range req.FunctionTools {
+			tools = append(tools, map[string]interface{}{
+				`type`: `function`,
+				`function`: map[string]interface{}{
+					`name`:        v.Name,
+					`description`: v.Description,
+					`parameters`:  v.Parameters,
+				},
+			})
+		}
+		req := openai.ChatCompletionRequest{
+			Model:       a.meta.Model,
+			Messages:    req.Messages,
+			Temperature: req.Temperature,
+			MaxTokens:   req.MaxToken,
+			Tools:       tools,
+		}
+		res, err := client.CreateChatCompletion(req)
+		if err != nil {
+			return ZhimaChatCompletionResponse{}, err
+		}
+		var functionToolCalls []FunctionToolCall
+		for _, toolCall := range res.Choices[0].Message.ToolCalls {
+			if toolCall.Type == `function` {
+				functionToolCalls = append(functionToolCalls, FunctionToolCall{
+					Name:      toolCall.Function.Name,
+					Arguments: toolCall.Function.Arguments,
+				})
+			}
+		}
+		return ZhimaChatCompletionResponse{
+			Result:            res.Choices[0].Message.Content,
+			FunctionToolCalls: functionToolCalls,
+			PromptToken:       res.Usage.PromptTokens,
+			CompletionToken:   res.Usage.CompletionTokens,
+		}, nil
+	case "ali", "baichuan", "moonshot", "lingyiwanwu", "deepseek", "zhipu", "minimax", "openaiAgent", "siliconflow":
+		var client *openai.Client
+		if a.meta.Corp == "ali" {
+			client = ali.NewClient(a.meta.APIKey).OpenAIClient
+		} else if a.meta.Corp == "baichuan" {
+			client = baichuan.NewClient(a.meta.APIKey).OpenAIClient
+		} else if a.meta.Corp == "moonshot" {
+			client = moonshot.NewClient(a.meta.APIKey).OpenAIClient
+		} else if a.meta.Corp == "lingyiwanwu" {
+			client = lingyiwanwu.NewClient(a.meta.APIKey).OpenAIClient
+		} else if a.meta.Corp == "deepseek" {
+			client = deepseek.NewClient(a.meta.APIKey).OpenAIClient
+		} else if a.meta.Corp == "zhipu" {
+			client = zhipu.NewClient(a.meta.APIKey).OpenAIClient
+		} else if a.meta.Corp == "minimax" {
+			client = minimax.NewClient(a.meta.APIKey).OpenAIClient
+		} else if a.meta.Corp == "openaiAgent" {
+			client = openaiagent.NewClient(a.meta.EndPoint, a.meta.APIKey, a.meta.APIVersion).OpenAIClient
+		} else if a.meta.Corp == "siliconflow" {
+			client = siliconflow.NewClient(a.meta.EndPoint, a.meta.APIKey, a.meta.APIVersion).OpenAIClient
+		}
+		var tools []interface{}
+		for _, v := range req.FunctionTools {
+			tools = append(tools, map[string]interface{}{
+				`type`: `function`,
+				`function`: map[string]interface{}{
+					`name`:        v.Name,
+					`description`: v.Description,
+					`parameters`:  v.Parameters,
+				},
+			})
+		}
+		req := openai.ChatCompletionRequest{
+			Model:       a.meta.Model,
+			Messages:    req.Messages,
+			Temperature: req.Temperature,
+			MaxTokens:   req.MaxToken,
+			Tools:       tools,
+		}
+		if tool.InArrayString(a.meta.Corp, []string{`ali`, `siliconflow`}) && a.meta.ChoosableThinking {
+			req.EnableThinking = &a.meta.EnabledThinking
+		}
+		if client == nil {
+			return ZhimaChatCompletionResponse{}, errors.New(`corp not supported`)
+		}
+		res, err := client.CreateChatCompletion(req)
+		if err != nil {
+			return ZhimaChatCompletionResponse{}, err
+		}
+		var functionToolCalls []FunctionToolCall
+		for _, toolCall := range res.Choices[0].Message.ToolCalls {
+			if toolCall.Type == `function` {
+				functionToolCalls = append(functionToolCalls, FunctionToolCall{
+					Name:      toolCall.Function.Name,
+					Arguments: toolCall.Function.Arguments,
+				})
+			}
+		}
+		return ZhimaChatCompletionResponse{
+			Result:            res.Choices[0].Message.Content,
+			ReasoningContent:  res.Choices[0].Message.ReasoningContent,
+			FunctionToolCalls: functionToolCalls,
+			PromptToken:       res.Usage.PromptTokens,
+			CompletionToken:   res.Usage.CompletionTokens,
+		}, nil
+	case "azure":
+		client := azure.NewClient(a.meta.EndPoint, a.meta.APIVersion, a.meta.APIKey, a.meta.Model)
+		var tools []interface{}
+		for _, v := range req.FunctionTools {
+			tools = append(tools, map[string]interface{}{
+				`type`: `function`,
+				`function`: map[string]interface{}{
+					`name`:        v.Name,
+					`description`: v.Description,
+					`parameters`:  v.Parameters,
+				},
+			})
+		}
+		req := azure.ChatCompletionRequest{
+			Model:       a.meta.Model,
+			Messages:    req.Messages,
+			Temperature: req.Temperature,
+			MaxTokens:   req.MaxToken,
+			Tools:       tools,
+		}
+		res, err := client.CreateChatCompletion(req)
+		if err != nil {
+			return ZhimaChatCompletionResponse{}, err
+		}
+		var functionToolCalls []FunctionToolCall
+		for _, toolCall := range res.Choices[0].Message.ToolCalls {
+			if toolCall.Type == `function` {
+				functionToolCalls = append(functionToolCalls, FunctionToolCall{
+					Name:      toolCall.Function.Name,
+					Arguments: toolCall.Function.Arguments,
+				})
+			}
+		}
+		return ZhimaChatCompletionResponse{
+			Result:            res.Choices[0].Message.Content,
+			FunctionToolCalls: functionToolCalls,
+			PromptToken:       res.Usage.PromptTokens,
+			CompletionToken:   res.Usage.CompletionTokens,
+		}, nil
+	case "baidu":
+		client := baidu.NewClient(a.meta.APIKey, a.meta.SecretKey, a.meta.Model)
+		var functions []baidu.Function
+		var tools []interface{}
+		if len(req.FunctionTools) > 0 {
+			if client.ApiVersion == define.ApiVersionV2 {
+				for _, v := range req.FunctionTools {
+					tools = append(tools, map[string]interface{}{
+						`type`: `function`,
+						`function`: map[string]interface{}{
+							`name`:        v.Name,
+							`description`: v.Description,
+							`parameters`:  v.Parameters,
+						},
+					})
+				}
+			} else {
+				for _, v := range req.FunctionTools {
+					functions = append(functions, baidu.Function{
+						Description: v.Description,
+						Name:        v.Name,
+						Parameters:  v.Parameters,
+					})
+				}
+			}
+		}
+		messages, system := MessagesPopSystemRole(req.Messages)
+		req := baidu.ChatCompletionRequest{
+			Model:           client.Model,
+			Messages:        messages,
+			Stream:          false,
+			Temperature:     req.Temperature,
+			System:          system,
+			MaxOutputTokens: req.MaxToken,
+			Functions:       functions,
+			Tools:           tools,
+		}
+		res, err := client.CreateChatCompletion(req)
+		if err != nil {
+			return ZhimaChatCompletionResponse{}, err
+		}
+		var functionToolCalls []FunctionToolCall
+		if client.ApiVersion == define.ApiVersionV2 && len(res.Choices) > 0 {
+			res.Result = res.Choices[0].Message.Content
+			res.ReasoningContent = res.Choices[0].Message.ReasoningContent
+			if len(tools) > 0 && res.Result == "" {
+				for _, toolCall := range res.Choices[0].Message.ToolCalls {
+					if toolCall.Type == `function` {
+						functionToolCalls = append(functionToolCalls, FunctionToolCall{
+							Name:      toolCall.Function.Name,
+							Arguments: toolCall.Function.Arguments,
+						})
+					}
+				}
+			}
+		} else if strings.Contains(res.FunctionCall.Thoughts, `prompt`) {
+			arguments := make(map[string]string)
+			err := basics.JsonDecode([]byte(res.FunctionCall.Arguments), &arguments)
+			if err != nil {
+				return ZhimaChatCompletionResponse{}, err
+			}
+			for k := range arguments {
+				arguments[k] = ``
+			}
+			res.FunctionCall.Arguments, _ = basics.JsonEncodeStr(arguments)
+
+			re := regexp.MustCompile(`"prompt":\s*"([^"]*)"`)
+			matches := re.FindStringSubmatch(res.FunctionCall.Thoughts)
+			if len(matches) > 1 {
+				res.Result = matches[1]
+			} else {
+				var argumentKeys []string
+				for _, argumentKey := range arguments {
+					argumentKeys = append(argumentKeys, argumentKey)
+				}
+				res.Result = `请提供必须参数: ` + strings.Join(argumentKeys, `, `)
+			}
+		}
+		return ZhimaChatCompletionResponse{
+			Result:            res.Result,
+			ReasoningContent:  res.ReasoningContent,
+			FunctionToolCalls: functionToolCalls,
+			PromptToken:       res.Usage.PromptTokens,
+			CompletionToken:   res.Usage.CompletionTokens,
+		}, nil
+	case "claude":
+		client := claude.NewClient(a.meta.APIKey)
+		maxTokens := 1024
+		if req.MaxToken > 0 {
+			maxTokens = req.MaxToken
+		}
+		var tools []claude.Tool
+		if len(req.FunctionTools) > 0 {
+			for _, v := range req.FunctionTools {
+				tools = append(tools, claude.Tool{
+					Name:        v.Name,
+					Description: v.Description,
+					InputSchema: v.Parameters,
+				})
+			}
+		}
+		messages, system := MessagesPopSystemRole(req.Messages)
+		req := claude.ChatCompletionRequest{
+			Model:       a.meta.Model,
+			Messages:    messages,
+			MaxTokens:   maxTokens,
+			Temperature: req.Temperature,
+			System:      system,
+			//Tools:       tools,
+		}
+		res, err := client.CreateChatCompletion(req)
+		if err != nil {
+			return ZhimaChatCompletionResponse{}, err
+		}
+		var functionToolCalls []FunctionToolCall
+		if res.Type == `tool_use` {
+			arguments, err := basics.JsonEncodeStr(res.Content[0].Input)
+			if err != nil {
+				return ZhimaChatCompletionResponse{}, err
+			}
+			functionToolCalls = append(functionToolCalls, FunctionToolCall{
+				Name:      res.Content[0].Name,
+				Arguments: arguments,
+			})
+		}
+		return ZhimaChatCompletionResponse{
+			Result:          res.Content[0].Text,
+			PromptToken:     res.Usage.InputTokens,
+			CompletionToken: res.Usage.OutputTokens,
+		}, nil
+	case "gemini":
+		client := gemini.NewClient(a.meta.APIKey, a.meta.Model)
+		var contents []gemini.Content
+		for _, v := range req.Messages {
+			if v.Role == "user" || v.Role == "system" {
+				contents = append(contents, gemini.Content{Role: "user", Parts: []gemini.Part{{Text: v.Content}}})
+			} else if v.Role == "assistant" {
+				contents = append(contents, gemini.Content{Role: "model", Parts: []gemini.Part{{Text: v.Content}}})
+			}
+		}
+		req := gemini.ChatCompletionRequest{
+			Contents:         contents,
+			GenerationConfig: gemini.GenerationConfig{Temperature: req.Temperature, MaxOutputTokens: req.MaxToken},
+		}
+		res, err := client.CreateChatCompletion(req)
+		if err != nil {
+			return ZhimaChatCompletionResponse{}, err
+		}
+		return ZhimaChatCompletionResponse{
+			Result:          res.Candidates[0].Content.Parts[0].Text,
+			PromptToken:     res.UsageMetadata.PromptTokenCount,
+			CompletionToken: res.UsageMetadata.CandidatesTokenCount,
+		}, nil
+	case "doubao":
+		client := volcenginev3.NewClient("https://ark.cn-beijing.volces.com/api/v3", a.meta.Model, a.meta.APIKey, a.meta.SecretKey, a.meta.Region)
+		var tools []interface{}
+		for _, v := range req.FunctionTools {
+			tools = append(tools, map[string]interface{}{
+				`type`: `function`,
+				`function`: map[string]interface{}{
+					`name`:        v.Name,
+					`description`: v.Description,
+					`parameters`:  v.Parameters,
+				},
+			})
+		}
+		req := openai.ChatCompletionRequest{
+			Model:       a.meta.Model,
+			Messages:    req.Messages,
+			Temperature: req.Temperature,
+			MaxTokens:   req.MaxToken,
+			Tools:       tools,
+		}
+		if a.meta.ChoosableThinking {
+			thinking := openai.Thinking{Type: openai.ThinkingTypeDisabled}
+			if a.meta.EnabledThinking {
+				thinking.Type = openai.ThinkingTypeEnabled
+			}
+			req.Thinking = &thinking
+		}
+		res, err := client.CreateChatCompletion(req)
+		if err != nil {
+			return ZhimaChatCompletionResponse{}, err
+		}
+		var functionToolCalls []FunctionToolCall
+		for _, toolCall := range res.Choices[0].Message.ToolCalls {
+			if toolCall.Type == `function` {
+				functionToolCalls = append(functionToolCalls, FunctionToolCall{
+					Name:      toolCall.Function.Name,
+					Arguments: toolCall.Function.Arguments,
+				})
+			}
+		}
+		return ZhimaChatCompletionResponse{
+			Result:            res.Choices[0].Message.Content,
+			ReasoningContent:  res.Choices[0].Message.ReasoningContent,
+			FunctionToolCalls: functionToolCalls,
+			PromptToken:       res.Usage.PromptTokens,
+			CompletionToken:   res.Usage.CompletionTokens,
+		}, nil
+	case "cohere":
+		client := cohere.NewClient(a.meta.APIKey)
+
+		var histories []cohere.ChatHistory
+		n := len(req.Messages)
+		for _, v := range req.Messages[:n-1] {
+			if v.Role == "system" {
+				histories = append(histories, cohere.ChatHistory{Role: "SYSTEM", Message: v.Content})
+			} else if v.Role == "user" {
+				histories = append(histories, cohere.ChatHistory{Role: "USER", Message: v.Content})
+			} else if v.Role == "assistant" {
+				histories = append(histories, cohere.ChatHistory{Role: "CHATBOT", Message: v.Content})
+			}
+		}
+
+		req := cohere.ChatCompletionRequest{
+			Message:     req.Messages[n-1].Content,
+			ChatHistory: histories,
+			MaxTokens:   req.MaxToken,
+			Temperature: req.Temperature,
+		}
+		res, err := client.CreateChatCompletion(req)
+		if err != nil {
+			return ZhimaChatCompletionResponse{}, err
+		}
+		return ZhimaChatCompletionResponse{
+			Result:          res.Text,
+			PromptToken:     res.Meta.Tokens.InputTokens,
+			CompletionToken: res.Meta.Tokens.OutputTokens,
+		}, nil
+	case "spark":
+		client := spark.NewClient(a.meta.APIKey, a.meta.APPID, a.meta.SecretKey, a.meta.Model)
+		var textFunctions []spark.TextFunction
+		if len(req.FunctionTools) > 0 && tool.InArrayString(a.meta.Model, []string{`Spark Pro`, `Spark Max`, `Spark4.0 Ultra`}) {
+			for _, v := range req.FunctionTools {
+				textFunctions = append(textFunctions, spark.TextFunction{
+					Name:        v.Name,
+					Description: v.Description,
+					Parameters:  v.Parameters,
+				})
+			}
+		}
+		req := spark.ChatCompletionRequest{
+			Parameter: spark.Parameter{
+				Chat: spark.Chat{
+					Temperature: req.Temperature,
+					MaxTokens:   req.MaxToken,
+				},
+			},
+			Payload: spark.RequestPayload{
+				Message: spark.RequestMessage{
+					Text: req.Messages,
+				},
+			},
+		}
+		if len(textFunctions) > 0 {
+			//req.Payload.Functions = &spark.Function{Text: textFunctions}
+		}
+		res, err := client.CreateChatCompletion(req)
+		if err != nil {
+			return ZhimaChatCompletionResponse{}, err
+		}
+		var functionToolCalls []FunctionToolCall
+		if len(res.Payload.Choices.Text[0].FunctionCall.Name) > 0 {
+			functionToolCalls = append(functionToolCalls, FunctionToolCall{
+				Name:      res.Payload.Choices.Text[0].FunctionCall.Name,
+				Arguments: res.Payload.Choices.Text[0].FunctionCall.Arguments,
+			})
+		}
+		return ZhimaChatCompletionResponse{
+			Result:            res.Payload.Choices.Text[0].Content,
+			FunctionToolCalls: functionToolCalls,
+			PromptToken:       res.Payload.Usage.Text.PromptTokens,
+			CompletionToken:   res.Payload.Usage.Text.CompletionTokens,
+		}, nil
+	case "hunyuan":
+		client := hunyuan.NewClient(a.meta.APIKey, a.meta.SecretKey, a.meta.Region)
+		r := tencentHunyuan.NewChatCompletionsRequest()
+		r.Model = common.StringPtr(a.meta.Model)
+		var systemContent string
+		for _, v := range req.Messages {
+			if v.Role == "system" {
+				systemContent = systemContent + `\n` + v.Content
+			}
+		}
+		if len(systemContent) > 0 {
+			r.Messages = append(r.Messages, &tencentHunyuan.Message{
+				Role:    common.StringPtr("system"),
+				Content: common.StringPtr(systemContent),
+			})
+		}
+		for _, v := range req.Messages {
+			if v.Role == "user" || v.Role == "assistant" {
+				r.Messages = append(r.Messages, &tencentHunyuan.Message{
+					Role:    common.StringPtr(v.Role),
+					Content: common.StringPtr(v.Content),
+				})
+			}
+		}
+		r.Temperature = common.Float64Ptr(req.Temperature)
+		res, err := client.CreateChatCompletion(*r)
+		if err != nil {
+			return ZhimaChatCompletionResponse{}, err
+		}
+		return ZhimaChatCompletionResponse{
+			Result:          *res.Choices[0].Message.Content,
+			PromptToken:     int(*res.Usage.PromptTokens),
+			CompletionToken: int(*res.Usage.CompletionTokens),
+		}, nil
+	case "ollama":
+		client := ollama.NewClient(a.meta.EndPoint, a.meta.Model)
+		var tools []interface{}
+		for _, v := range req.FunctionTools {
+			tools = append(tools, map[string]interface{}{
+				`type`: `function`,
+				`function`: map[string]interface{}{
+					`name`:        v.Name,
+					`description`: v.Description,
+					`parameters`:  v.Parameters,
+				},
+			})
+		}
+		req := ollama.ChatCompletionRequest{
+			Model:    a.meta.Model,
+			Messages: req.Messages,
+			Tools:    tools,
+			Options: map[string]interface{}{
+				"temperature": req.Temperature,
+				"num_ctx":     req.MaxToken,
+			},
+		}
+		res, err := client.CreateChatCompletion(req)
+		logs.Info("CreateChatCompletionStream:req:%v,res:%v,%v", req, res, err)
+		if err != nil {
+			return ZhimaChatCompletionResponse{}, err
+		}
+		if len(res.Message.ReasoningContent) == 0 { //兼容处理
+			res.Message.ReasoningContent = res.Message.Thinking
+		}
+		var functionToolCalls []FunctionToolCall
+		for _, toolCall := range res.Message.ToolCalls {
+			functionToolCalls = append(functionToolCalls, FunctionToolCall{
+				Name:      toolCall.Function.Name,
+				Arguments: tool.JsonEncodeNoError(toolCall.Function.Arguments),
+			})
+		}
+		return ZhimaChatCompletionResponse{
+			Result:            res.Message.Content,
+			ReasoningContent:  res.Message.ReasoningContent,
+			FunctionToolCalls: functionToolCalls,
+			PromptToken:       res.PromptEvalCount,
+			CompletionToken:   res.EvalCount,
+		}, nil
+	case "xinference":
+		client := xinference.NewClient(a.meta.EndPoint, a.meta.APIVersion, a.meta.Model)
+		req := xinference.ChatCompletionRequest{
+			Model:       a.meta.Model,
+			Messages:    req.Messages,
+			MaxTokens:   req.MaxToken,
+			Temperature: req.Temperature,
+		}
+		res, err := client.CreateChatCompletion(req)
+		if err != nil {
+			return ZhimaChatCompletionResponse{}, err
+		}
+		return ZhimaChatCompletionResponse{
+			Result:          res.Choices[0].Message.Content,
+			PromptToken:     res.Usage.PromptTokens,
+			CompletionToken: res.Usage.CompletionTokens,
+		}, nil
+	}
+
+	return ZhimaChatCompletionResponse{}, nil
+}

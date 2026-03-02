@@ -1,0 +1,21 @@
+// Copyright © 2016- 2025 Wuhan Sesame Small Customer Service Network Technology Co., Ltd.
+
+package adaptor
+
+import "github.com/AsswlIot/botllm_adaptor/api/hunyuan"
+
+type TencentStreamResult struct {
+	*hunyuan.ChatCompletionStream
+}
+
+func (r *TencentStreamResult) Read() (ZhimaChatCompletionResponse, error) {
+	responseTencent, err := r.Recv()
+	if err != nil {
+		return ZhimaChatCompletionResponse{}, err
+	}
+	return ZhimaChatCompletionResponse{
+		Result:          *responseTencent.Choices[0].Delta.Content,
+		PromptToken:     int(*responseTencent.Usage.PromptTokens),
+		CompletionToken: int(*responseTencent.Usage.CompletionTokens),
+	}, nil
+}
